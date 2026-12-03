@@ -1,3 +1,5 @@
+//DEPRICIATED --> Now uses the actual APV readings from IperfVision.swift
+
 // fake value for the APV test. 
 
 #include <stdio.h>
