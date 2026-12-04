@@ -1,5 +1,5 @@
 # LinkingAndUI
-This repo is for the "linking" aspect. This program runs in C by default and hosts the client* (not server) from the IperfVision.swift app. The Linker obtains .json files from both the IperfVision app, and from our monitoring device/software (Raspberry pie/pc/Wi-Spy) --> interpolates the data -> sends the the UI display --> offers suggestions/fixes
+This repo is for the "linking" aspect. This program runs in C by default and hosts the client* (not server) from the IperfVision.swift app. The Linker obtains .json files from both the IperfVision app, and from our monitoring device/software (csi-monitor on the Intel AX210 PC, fetched over HTTP) --> interpolates the data -> sends the the UI display --> offers suggestions/fixes
 
 ================================
 ===================
@@ -10,7 +10,7 @@ How to connect:
 
 2) You'll need your ip adress, (to get the ip go to settings -> wifi -> details -> scroll until you find ip adress (router not needed)
 
-Note: The app outputs APV_reading.json at ~/Library/Containers/com.jacobbiehlpersonalteam.IperfVision/Data/Documents/. server_side displays its received_mbps, sent_mbps, server_host, and timestamp values. The diagnosis uses received_mbps; fake network speed is generated randomly between 60% and 100% of that rate.
+Note: The app outputs APV_reading.json at ~/Library/Containers/com.jacobbiehlpersonalteam.IperfVision/Data/Documents/. server_side displays its received_mbps, sent_mbps, server_host, and timestamp values. The diagnosis uses received_mbps. With MONITOR_URL set (step 3), the network speed comes from csi-monitor; without it, a fake network speed is generated randomly between 60% and 100% of that rate.
 
 3)
 Next: Run the server_side app (copy and paste into Terminal for ease (cmd + space -> Terminal -> Enter):
@@ -18,7 +18,14 @@ Next: Run the server_side app (copy and paste into Terminal for ease (cmd + spac
 Paste:
 cd "/Users/<your_user>/Documents/APV-iperf-main/readinglink"
 cc -std=c11 -Wall -Wextra server_side.c data_norm.c check_connection.c -o server_side
+
+Live data (csi-monitor running on the AX210 PC; get the PC's ip with `hostname -I` on the PC):
+MONITOR_URL=http://<pc-ip>:8080/reading ./server_side
+
+Fake data (no monitor PC):
 ./server_side
+
+To check the Mac can reach the PC: curl http://<pc-ip>:8080/health
 
 4) 
 Then: If you want to check the APV reading again, re-run this on the apv side, the APV_reading.json will update, and then the UI will update over time
@@ -34,6 +41,8 @@ over slightly different time windows.
 
 What we're interested in from the APV is essentially "how good is my connection/speed", so we need to launch the *SERVER* side on the Vision Pro.
 Vision Pro as server measures how fast data gets to it(its download speed). This is what we care about for streaming because Mac Virtual Display, and so on all push data toward the headset.
+
+csi-monitor counts all traffic on the channel, including a running iperf test. To leave the test out, add the Mac's and Vision Pro's MAC addresses to exclude_macs in csi-monitor's config.ini.
 
 
 
@@ -86,12 +95,12 @@ this takes two numbers over time
 when the apv app is loaded on the Apple Vision Pro, it will collect a current amount of max badwidth the device and network can recieve (at the point of running & its current location in space),
  we will take in this number and store it for later. this variable will be called "APV_B".
 
-Next, the rasberry pie is collecting data on the netowrk. From here we work out what the "average" that the network/channel can support. This number is dynamic,
+Next, the monitoring PC (csi-monitor) is collecting data on the netowrk. From here we work out what the "average" that the network/channel can support. This number is dynamic,
 it will change as time goes on. The badwith is split into width and amplitude. The width is how much traffic/flow the proticol can handle (wifi 4/5/6), and the 
 amplitude how much traffic is on the network/channel. in practice, lets say a the wifi is rated for 1gbps, we really dont want to go over 50% of this or else we may
 start to notice inturuptions during traffic spikes (which is bad for our purposes)
 
- the raspberry pie will monitor the network and give an average over 15 seconds, compares it to the max that was determined by the APV, and we can make a report
+ csi-monitor will monitor the channel and give an average over 15 seconds (the "speed" field, in Mbps), compares it to the max that was determined by the APV, and we can make a report
 
 the data_norm.c will do the math for taking in the data from the external devices, running the calculations, and then returning a number based on the scenarios below
 

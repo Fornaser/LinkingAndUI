@@ -8,6 +8,11 @@
 
 // Generate test network-speed data; APV readings come from the Vision Pro app.
 static void generate_fake_network_data(void) {
+	const char *monitor_url = getenv("MONITOR_URL");
+	if (monitor_url != NULL && monitor_url[0] != '\0') {
+		printf("Using live monitor: %s\n", monitor_url);
+		return;
+	}
 #ifdef _WIN32
     int network_status = system("gcc -Wall -Wextra -std=c11 -o FAKE_speed_gen.exe FAKE_speed_gen.c data_norm.c && FAKE_speed_gen.exe");
 #else

@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L  /* popen/pclose under -std=c11 */
+
 #include "data_norm.h"
 
 #include <ctype.h>
@@ -183,18 +185,66 @@ int normalize_data(double apv_received_mbps, double current_network_speed) {
     return DATA_NORM_OVERLOADED;
 }
 
+/*
+ * Network reading source:
+ *   MONITOR_URL set   -> fetch live JSON from the csi-monitor PC with curl,
+ *                        e.g. MONITOR_URL=http://192.168.1.50:8080/reading
+ *   MONITOR_URL unset -> read FAKE_data_stream.json (previous behavior)
+ */
+static int read_network_json(char *buffer, size_t buffer_size) {
+    const char *url = getenv("MONITOR_URL");
+    int from_monitor = (url != NULL && url[0] != '\0');
+    FILE *fp;
+
+    if (from_monitor) {
+        for (const char *c = url; *c != '\0'; c++) {
+            if (!isalnum((unsigned char)*c) && strchr(":/._-", *c) == NULL) {
+                fprintf(stderr, "MONITOR_URL contains unsupported characters.\n");
+                return -1;
+            }
+        }
+        char command[512];
+        int length = snprintf(command, sizeof(command), "curl -s -f --max-time 3 '%s'", url);
+        if (length < 0 || (size_t)length >= sizeof(command)) {
+            fprintf(stderr, "MONITOR_URL is too long.\n");
+            return -1;
+        }
+        fp = popen(command, "r");
+    } else {
+        fp = fopen("FAKE_data_stream.json", "r");
+    }
+    if (fp == NULL) {
+        perror(from_monitor ? "curl" : "FAKE_data_stream.json");
+        return -1;
+    }
+
+    size_t bytes_read = fread(buffer, 1, buffer_size - 1, fp);
+    buffer[bytes_read] = '\0';
+    int close_status = from_monitor ? pclose(fp) : fclose(fp);
+    if (close_status != 0 || bytes_read == 0) {
+        fprintf(stderr, "Could not read network data from %s.\n",
+                from_monitor ? url : "FAKE_data_stream.json");
+        return -1;
+    }
+    return 0;
+}
+
 int data_norm(double apv_received_mbps) {
     double current_network_speed = -1.0;
-    char network_json[256];
-    FILE *fp = fopen("FAKE_data_stream.json", "r");
-    if (fp == NULL) {
-        perror("FAKE_data_stream.json");
+    char network_json[8192];
+    if (read_network_json(network_json, sizeof(network_json)) != 0) {
         return DATA_NORM_NO_CONNECTION;
     }
 
-    size_t bytes_read = fread(network_json, 1, sizeof(network_json) - 1, fp);
-    network_json[bytes_read] = '\0';
-    fclose(fp);
+    /* Live monitor readings carry a status; the fake file does not. */
+    if (strstr(network_json, "\"status\"") != NULL) {
+        char status[32];
+        if (parse_json_string(network_json, "status", status, sizeof(status)) == 0 &&
+            strcmp(status, "ok") != 0) {
+            printf("Monitor status: %s\n", status);
+        }
+    }
+
     if (parse_json_number(network_json, "speed", &current_network_speed) != 0) {
         return DATA_NORM_NO_CONNECTION;
     }
