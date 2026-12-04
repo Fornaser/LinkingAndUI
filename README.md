@@ -27,6 +27,10 @@ Fake data (no monitor PC):
 
 To check the Mac can reach the PC: curl http://<pc-ip>:8080/health
 
+Live viewer (window with the channel usage graph and alerts):
+python3 apv_viewer.py --monitor http://<pc-ip>:8080/reading
+(Uses MONITOR_URL if it's set. Without a monitor it falls back to the placeholder usage from APV_reading.json; --demo shows fake data.)
+
 4) 
 Then: If you want to check the APV reading again, re-run this on the apv side, the APV_reading.json will update, and then the UI will update over time
 Because of the limitation of the APV, you more than likely will need reopen the Vision Pro's serverside window app and click "start" again (but I cannot say for certain at the moment).

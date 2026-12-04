@@ -1,8 +1,10 @@
 import argparse
 import json
+import os
 import random
 import textwrap
 import time
+import urllib.request
 from collections import deque, namedtuple
 from pathlib import Path
  
@@ -10,6 +12,13 @@ from pathlib import Path
 # a different file, like the one fake apv writer makes.
 JSON_FILE = (Path.home() / "Library" / "Containers" / "com.jacobbiehlpersonalteam.IperfVision"
              / "Data" / "Documents" / "APV_reading.json")
+ 
+# The channel monitor (csi-monitor on the AX210 PC). Use --monitor URL, or set
+# MONITOR_URL like the linker does, e.g. http://192.168.1.50:8080/reading.
+# With it, usage is the channel's busy time (airtime) instead of the placeholder.
+MONITOR_URL = os.environ.get("MONITOR_URL", "")
+MONITOR_POLL_SECONDS = 1.0       # the monitor recomputes its reading once a second
+MONITOR_STALE_AFTER_SECONDS = 5  # the monitor sends data continuously
  
 POLL_MS = 100            # how often to check the file (in ms)
 WINDOW_SECONDS = 60      # how much time the graph shows
@@ -68,6 +77,7 @@ def usage_percent(reading):
     This rule is a placeholder: how far received is from sent, as a percent of
     sent. On the sample file that comes out around 0.001%. If usage should mean
     something else, this is the only function that needs to change.
+    Only used without --monitor; with it, monitor_usage_percent() is used.
  
     Raises KeyError, ValueError or TypeError if the reading can't be used.
     """
@@ -76,6 +86,24 @@ def usage_percent(reading):
     if sent <= 0:
         raise ValueError("sent_mbps must be above zero")
     return min(100.0, abs(sent - received) / sent * 100.0)
+ 
+ 
+def monitor_usage_percent(reading):
+    """
+    Usage from the channel monitor: percent of time the Wi-Fi channel was busy.
+ 
+    Uses the latest whole second (airtime_pct_1s) so spikes and dips show; the
+    purple line averages it. Falls back to the monitor's 15 s average.
+ 
+    Raises KeyError, ValueError or TypeError if the reading can't be used, for
+    example when the monitor's capture is down and the value is null.
+    """
+    value = reading.get("airtime_pct_1s")
+    if value is None:
+        value = reading["airtime_pct"]
+    if value is None:
+        raise ValueError(f"the monitor has no airtime data (status: {reading.get('status')})")
+    return max(0.0, min(100.0, float(value)))
  
  
 LEVEL_ORDER = ["healthy", "normal", "elevated", "high", "critical", "severe"]
@@ -197,7 +225,9 @@ def find_alerts(history, now):
     return alerts
  
  
-def evaluate_status(history, now, last_error=None, file_name="APV_reading.json"):
+def evaluate_status(history, now, last_error=None, file_name="APV_reading.json",
+                    stale_after=STALE_AFTER_SECONDS,
+                    stale_hint="Check that IperfVision is running and the headset is connected."):
     """
     Work out what the status panel should say. The main status comes from the
     latest reading, unless that reading is too old to trust.
@@ -210,10 +240,9 @@ def evaluate_status(history, now, last_error=None, file_name="APV_reading.json")
  
     latest = history[-1]
     age = now - latest.t
-    if age > STALE_AFTER_SECONDS:
-        detail = (f"No new reading for {age:.0f} s (limit {STALE_AFTER_SECONDS} s). "
-                  "The measurement stream may have stopped. Check that IperfVision "
-                  "is running and the headset is connected.")
+    if age > stale_after:
+        detail = (f"No new reading for {age:.0f} s (limit {stale_after} s). "
+                  f"The measurement stream may have stopped. {stale_hint}")
         if last_error:
             detail += f" Latest file problem: {last_error}."
         return Status("stale", None, ORANGE, "No recent data", detail, [])
@@ -240,10 +269,25 @@ def read_file_text(path):
         return None, f"could not read the file ({err.strerror or err})"
  
  
+def read_url_text(url, timeout=1.0):
+    """Returns (text, None), or (None, reason) if the monitor can't be reached."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read().decode("utf-8"), None
+    except (OSError, ValueError) as err:
+        reason = getattr(err, "reason", None) or err
+        return None, f"could not reach the channel monitor ({reason})"
+ 
+ 
 class Viewer:
-    def __init__(self, path=JSON_FILE, demo=False):
+    def __init__(self, path=JSON_FILE, demo=False, monitor_url=""):
         self.path = Path(path).expanduser()
         self.demo = demo
+        self.monitor_url = monitor_url
+        self.monitor_status = None           # the monitor's "status" field, latest reading
+        self._monitor_next = 0.0
+        self._last_stamp = None              # monitor timestamp behind the last reading
+        self._apv_rates = None               # (sent, received) from the latest good APV file
         self.history = deque(maxlen=20000)   # oldest first
         self.last_text = None                # file contents behind the last reading we used
         self.last_error = None               # why the latest file contents couldn't be used
@@ -265,6 +309,8 @@ class Viewer:
         now = time.time() if now is None else now
         if self.demo:
             added = self._poll_demo(now)
+        elif self.monitor_url:
+            added = self._poll_monitor(now)
         else:
             added = self._poll_file(now)
         while self.history and self.history[0].t < now - self.KEEP_SECONDS:
@@ -294,6 +340,50 @@ class Viewer:
         self.history.append(reading)
         return True
  
+    def _poll_monitor(self, now):
+        if now < self._monitor_next:
+            return False
+        self._monitor_next = now + MONITOR_POLL_SECONDS
+        self._read_apv_rates()
+        text, problem = read_url_text(self.monitor_url)
+        if text is None:
+            self.last_error = problem
+            return False
+        try:
+            data = json.loads(text)
+            stamp = data["timestamp"]
+        except (ValueError, KeyError, TypeError):
+            self.last_error = "the channel monitor sent an unusable reply"
+            return False
+        if stamp == self._last_stamp:
+            return False                    # same second as the last reading
+        try:
+            usage = monitor_usage_percent(data)
+        except (KeyError, ValueError, TypeError, AttributeError) as err:
+            self.last_error = f"unusable monitor reading ({type(err).__name__}: {err})"
+            self.monitor_status = data.get("status") if isinstance(data, dict) else None
+            return False
+        self._last_stamp = stamp
+        self.last_error = None
+        self.monitor_status = data.get("status")
+        sent, received = self._apv_rates or (0.0, 0.0)
+        self.history.append(Reading(now, usage, sent, received))
+        return True
+ 
+    def _read_apv_rates(self):
+        """
+        Latest iperf rates from APV_reading.json, for the info line and the
+        throughput-drop alert. Optional with --monitor; keeps the last good pair.
+        """
+        text, _problem = read_file_text(self.path)
+        if text is None:
+            return
+        try:
+            data = json.loads(text)
+            self._apv_rates = (float(data["sent_mbps"]), float(data["received_mbps"]))
+        except (ValueError, KeyError, TypeError):
+            pass
+ 
     def _poll_demo(self, now):
         if now < self._demo_next:
             return False
@@ -308,11 +398,18 @@ class Viewer:
  
     def display_path(self):
         """The location, with the home folder shortened to ~."""
+        if self.monitor_url and not self.demo:
+            return self.monitor_url
         text = str(self.path)
         home = str(Path.home())
         return "~" + text[len(home):] if text.startswith(home) else text
  
     def status(self, now):
+        if self.monitor_url and not self.demo:
+            return evaluate_status(list(self.history), now, self.last_error, self.display_path(),
+                                   stale_after=MONITOR_STALE_AFTER_SECONDS,
+                                   stale_hint="Check that csi-monitor is running on the monitoring "
+                                              "PC and reachable from this computer.")
         return evaluate_status(list(self.history), now, self.last_error, self.display_path())
  
  
@@ -447,7 +544,15 @@ def draw_scene(c, viewer, width, height, now):
                       fill=point_colour(y), outline="")
  
     # the line of numbers above the status panel
-    if readings:
+    if readings and viewer.monitor_url and not viewer.demo:
+        r = readings[-1]
+        info = f"Channel airtime (last second): {r.usage:.1f}%     "
+        if r.received > 0:
+            info += f"(iperf: sent {r.sent:,.1f} Mbps, received {r.received:,.1f} Mbps)     "
+        if viewer.monitor_status not in (None, "ok"):
+            info += f"monitor status: {viewer.monitor_status}     "
+        info += f"updated {max(0.0, now - r.t):.1f} s ago"
+    elif readings:
         r = readings[-1]
         info = (f"Latest usage: {r.usage:.2f}%     "
                 f"(sent {r.sent:,.1f} Mbps, received {r.received:,.1f} Mbps)     "
@@ -510,8 +615,11 @@ def main():
                         help="path to APV_reading.json (default: the IperfVision app's Documents folder)")
     parser.add_argument("--demo", action="store_true",
                         help="use fake readings to preview the warning levels")
+    parser.add_argument("--monitor", default=MONITOR_URL, metavar="URL",
+                        help="channel monitor reading, e.g. http://<pc-ip>:8080/reading "
+                             "(default: the MONITOR_URL environment variable)")
     args = parser.parse_args()
-    run(Viewer(path=args.file, demo=args.demo))
+    run(Viewer(path=args.file, demo=args.demo, monitor_url=args.monitor))
  
  
 if __name__ == "__main__":
